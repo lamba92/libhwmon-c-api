@@ -1,6 +1,8 @@
 @file:OptIn(ExperimentalKotlinGradlePluginApi::class)
 
+import org.gradle.process.ExecOperations
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
+import javax.inject.Inject
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -18,38 +20,108 @@ version =
 val nativeBinariesDir = layout.buildDirectory.dir("binaries/win-x64")
 val libFile = nativeBinariesDir.map { it.file("libhwmon.lib") }
 
-val publishNativeHwmonLib by tasks.registering(Exec::class) {
-    group = "build"
-    description = "Compiles LibHwmon NativeAOT static library using dotnet"
-    workingDir = projectDir
-    inputs.dir("src/mingwMain/csharp")
-    inputs.file("LibHwmon.csproj")
+abstract class PublishNativeHwmonTask
+    @Inject
+    constructor(
+        private val execOperations: ExecOperations,
+    ) : DefaultTask() {
+        @get:InputFiles
+        @get:PathSensitive(PathSensitivity.RELATIVE)
+        abstract val inputFiles: ConfigurableFileCollection
 
-    val dotnetPath =
-        file("${System.getProperty("user.home")}/.dotnet/dotnet.exe").takeIf { it.exists() }?.absolutePath
-            ?: file("${System.getProperty("user.home")}/.dotnet/dotnet").takeIf { it.exists() }?.absolutePath
-            ?: "dotnet"
+        @get:OutputDirectory
+        abstract val outputDir: DirectoryProperty
 
-    commandLine(
-        dotnetPath,
-        "publish",
-        "LibHwmon.csproj",
-        "-c",
-        "Release",
-        "-r",
-        "win-x64",
-        "-o",
-        nativeBinariesDir.get().asFile.absolutePath,
-    )
+        @get:OutputFile
+        abstract val outputLibFile: RegularFileProperty
 
-    doLast {
-        val intermediateLib = file("bin/Release/net8.0-windows/win-x64/native/libhwmon.lib")
-        if (intermediateLib.exists()) {
-            intermediateLib.copyTo(libFile.get().asFile, overwrite = true)
+        @get:Internal
+        abstract val repoDir: DirectoryProperty
+
+        @get:Internal
+        abstract val nugetOutDir: DirectoryProperty
+
+        @TaskAction
+        fun run() {
+            val rootDir = repoDir.get().asFile
+            val nugetOut = nugetOutDir.get().asFile
+            nugetOut.deleteRecursively()
+            nugetOut.mkdirs()
+
+            val userHome = File(System.getProperty("user.home"))
+            userHome.resolve(".nuget/packages/diskinfotoolkit/2.2.3").deleteRecursively()
+            userHome.resolve(".nuget/packages/librehardwaremonitorlib/0.9.7-local").deleteRecursively()
+
+            val dotnetPath =
+                userHome.resolve(".dotnet/dotnet.exe").takeIf { it.exists() }?.absolutePath
+                    ?: userHome.resolve(".dotnet/dotnet").takeIf { it.exists() }?.absolutePath
+                    ?: "dotnet"
+
+            val nugetConfigPath = rootDir.resolve("NuGet.Config").absolutePath
+
+            fun runDotnet(vararg args: String) {
+                execOperations.exec {
+                    workingDir = rootDir
+                    commandLine(dotnetPath, *args)
+                }
+            }
+
+            runDotnet(
+                "build",
+                "deps/dit/DiskInfoToolkit/DiskInfoToolkit.csproj",
+                "-c",
+                "Release",
+                "-p:TargetFrameworks=net8.0",
+                "-p:PackageVersion=2.2.3",
+                "-p:RestoreConfigFile=$nugetConfigPath",
+                "-p:PackageOutputPath=${nugetOut.absolutePath}",
+            )
+            runDotnet(
+                "build",
+                "deps/lhm/LibreHardwareMonitorLib/LibreHardwareMonitorLib.csproj",
+                "-c",
+                "Release",
+                "-p:TargetFrameworks=net8.0",
+                "-p:Platform=x64",
+                "-p:Version=0.9.7-local",
+                "-p:PackageVersion=0.9.7-local",
+                "-p:RestoreConfigFile=$nugetConfigPath",
+                "-p:PackageOutputPath=${nugetOut.absolutePath}",
+            )
+            runDotnet("restore", "LibHwmon.csproj", "--force")
+            runDotnet(
+                "publish",
+                "LibHwmon.csproj",
+                "-c",
+                "Release",
+                "-r",
+                "win-x64",
+                "--no-restore",
+                "-o",
+                outputDir.get().asFile.absolutePath,
+            )
+
+            val intermediateLib = rootDir.resolve("bin/Release/net8.0-windows/win-x64/native/libhwmon.lib")
+            if (intermediateLib.exists()) {
+                intermediateLib.copyTo(outputLibFile.get().asFile, overwrite = true)
+            }
         }
     }
 
-    outputs.file(libFile)
+val publishNativeHwmonLib by tasks.registering(PublishNativeHwmonTask::class) {
+    group = "build"
+    description = "Compiles DiskInfoToolkit, LibreHardwareMonitorLib, and LibHwmon NativeAOT libraries using dotnet"
+    repoDir.set(layout.projectDirectory)
+    nugetOutDir.set(layout.buildDirectory.dir("nuget"))
+    outputDir.set(nativeBinariesDir)
+    outputLibFile.set(libFile)
+    inputFiles.from(
+        fileTree("src/mingwMain/csharp"),
+        file("LibHwmon.csproj"),
+        file("NuGet.Config"),
+        fileTree("deps/dit/DiskInfoToolkit") { exclude("bin/**", "obj/**") },
+        fileTree("deps/lhm/LibreHardwareMonitorLib") { exclude("bin/**", "obj/**") },
+    )
 }
 
 kotlin {

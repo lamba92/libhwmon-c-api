@@ -1,0 +1,7 @@
+[submodule "deps/lhm"]
+	path = deps/lhm
+	url = https://github.com/LibreHardwareMonitor/LibreHardwareMonitor.git
+[submodule "deps/dit"]
+	path = deps/dit
+	url = https://github.com/lamba92/DiskInfoToolkit.git
+	branch = feat/amd-raid-nvme-smart
